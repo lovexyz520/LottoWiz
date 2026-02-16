@@ -1,0 +1,19 @@
+[project]
+name = "lottowiz"
+version = "0.1.0"
+description = "LottoWiz - 台灣大樂透智慧預測系統"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "taiwanlottery",
+    "pandas",
+    "numpy",
+    "scikit-learn",
+    "xgboost",
+    "lightgbm",
+    "torch",
+    "networkx",
+    "plotly",
+    "streamlit",
+    "scipy",
+]
