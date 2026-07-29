@@ -272,6 +272,51 @@ class TransformerModel:
 # 訓練 & 評估
 # ---------------------------------------------------------------------------
 
+def auc_null_z(y_true: np.ndarray, y_score: np.ndarray) -> tuple[float, float]:
+    """計算 AUC 及其對 H0: AUC = 0.5 的 z 值
+
+    不能用「跨 fold 的 AUC 標準差」來估誤差 —— TimeSeriesSplit 的訓練集是逐步
+    成長且互相嵌套的，fold 之間高度相關，標準差會嚴重低估真實抽樣誤差。
+    （實測 Logistic Regression 的 fold 間 std 只有 0.0007，會把 AUC=0.5038
+    誤判成 z=9.4 的「顯著」訊號，正好犯下本模組想避免的雜訊放大。）
+
+    正確做法是用 Mann-Whitney U 統計量在虛無假設下的精確標準誤：
+        SE0 = sqrt((n_pos + n_neg + 1) / (12 * n_pos * n_neg))
+    這是 AUC=0.5 時的理論標準誤，與樣本數直接掛鉤。
+
+    Returns:
+        (auc, z)
+    """
+    y_true = np.asarray(y_true).ravel()
+    y_score = np.asarray(y_score).ravel()
+    n_pos = int((y_true == 1).sum())
+    n_neg = int((y_true == 0).sum())
+    if n_pos == 0 or n_neg == 0:
+        return 0.5, 0.0
+    try:
+        auc = float(roc_auc_score(y_true, y_score))
+    except ValueError:
+        return 0.5, 0.0
+    se0 = np.sqrt((n_pos + n_neg + 1) / (12.0 * n_pos * n_neg))
+    return auc, float((auc - 0.5) / se0) if se0 > 0 else 0.0
+
+
+def draw_level_splits(n_rows: int, n_splits: int):
+    """以「期」為單位做 walk-forward 切分
+
+    X 的排列是每期連續 49 列。直接對列索引做 TimeSeriesSplit 會讓切點落在
+    某一期的 49 個號碼中間，把同一期的號碼分到 train 和 val 兩側 —— 同期洩漏。
+    這裡先對「期」切分，再展開成列索引。
+    """
+    n_draws = n_rows // NUM_COUNT
+    offsets = np.arange(NUM_COUNT)
+    tscv = TimeSeriesSplit(n_splits=n_splits)
+    for tr_draws, va_draws in tscv.split(np.arange(n_draws)):
+        tr_rows = (tr_draws[:, None] * NUM_COUNT + offsets).ravel()
+        va_rows = (va_draws[:, None] * NUM_COUNT + offsets).ravel()
+        yield tr_rows, va_rows
+
+
 def train_traditional_models(
     df: pd.DataFrame,
     model_params: dict | None = None,
@@ -282,14 +327,13 @@ def train_traditional_models(
 
     Returns:
         dict with model_name -> {model, metrics, feature_importances, probabilities}
+        probabilities 是「下一期」49 個號碼的預測機率（非最新已開出的一期）。
     """
-    X, y = build_ml_dataset(df)
+    X, y, X_next = build_ml_dataset(df)
     if len(X) == 0:
         return {}
 
     models = get_traditional_models(model_params)
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
 
     results = {}
     total_models = len(models)
@@ -299,13 +343,16 @@ def train_traditional_models(
             progress_callback(idx, total_models, f"訓練 {name}...")
 
         try:
-            # Time-series cross-validation
-            tscv = TimeSeriesSplit(n_splits=n_splits)
             cv_aucs = []
             cv_f1s = []
+            oof_y, oof_p = [], []  # 蒐集 out-of-fold 預測，用來算整體顯著性
 
-            for train_idx, val_idx in tscv.split(X_scaled):
-                X_train, X_val = X_scaled[train_idx], X_scaled[val_idx]
+            for train_idx, val_idx in draw_level_splits(len(X), n_splits):
+                # scaler 只能看訓練集。原本在 CV 之前就 fit_transform 全部資料，
+                # 等於把驗證集的分佈資訊洩漏進標準化參數。
+                fold_scaler = StandardScaler()
+                X_train = fold_scaler.fit_transform(X[train_idx])
+                X_val = fold_scaler.transform(X[val_idx])
                 y_train, y_val = y[train_idx], y[val_idx]
 
                 model.fit(X_train, y_train)
@@ -315,23 +362,24 @@ def train_traditional_models(
                 else:
                     y_prob = model.decision_function(X_val)
 
-                try:
-                    cv_aucs.append(roc_auc_score(y_val, y_prob))
-                except ValueError:
-                    cv_aucs.append(0.5)
+                fold_auc, _ = auc_null_z(y_val, y_prob)
+                cv_aucs.append(fold_auc)
+                oof_y.append(y_val)
+                oof_p.append(y_prob)
                 y_pred = (y_prob > 0.5).astype(int)
                 cv_f1s.append(f1_score(y_val, y_pred, zero_division=0))
 
-            # 用全部資料重新訓練
+            # 用全部資料重新訓練（scaler 也在此重新 fit）
+            final_scaler = StandardScaler()
+            X_scaled = final_scaler.fit_transform(X)
             model.fit(X_scaled, y)
 
-            # 預測最新一期的機率
-            # 取最後 49 筆 (最新一期的 49 個號碼)
-            last_X = X_scaled[-NUM_COUNT:]
+            # 預測「下一期」：用 X_next，不是 X 的最後 49 列
+            next_scaled = final_scaler.transform(X_next)
             if hasattr(model, "predict_proba"):
-                probs = model.predict_proba(last_X)[:, 1]
+                probs = model.predict_proba(next_scaled)[:, 1]
             else:
-                probs = model.decision_function(last_X)
+                probs = model.decision_function(next_scaled)
                 probs = 1 / (1 + np.exp(-probs))  # sigmoid
 
             # 特徵重要性
@@ -341,13 +389,20 @@ def train_traditional_models(
             elif hasattr(model, "coef_"):
                 feat_imp = np.abs(model.coef_).flatten()
 
+            n_folds = max(len(cv_aucs), 1)
+            pooled_auc, pooled_z = auc_null_z(
+                np.concatenate(oof_y), np.concatenate(oof_p)
+            )
             results[name] = {
                 "model": model,
-                "scaler": scaler,
+                "scaler": final_scaler,
                 "metrics": {
-                    "auc_roc": np.mean(cv_aucs),
-                    "f1": np.mean(cv_f1s),
-                    "cv_auc_std": np.std(cv_aucs),
+                    "auc_roc": float(np.mean(cv_aucs)),
+                    "f1": float(np.mean(cv_f1s)),
+                    "cv_auc_std": float(np.std(cv_aucs)),
+                    "n_folds": n_folds,
+                    "oof_auc": pooled_auc,
+                    "auc_z": pooled_z,
                 },
                 "feature_importances": feat_imp,
                 "probabilities": probs,
@@ -356,7 +411,7 @@ def train_traditional_models(
             results[name] = {
                 "model": None,
                 "error": str(e),
-                "metrics": {"auc_roc": 0, "f1": 0},
+                "metrics": {"auc_roc": 0, "f1": 0, "cv_auc_std": 0, "n_folds": 0},
                 "probabilities": np.ones(NUM_COUNT) / NUM_COUNT,
             }
 
@@ -381,9 +436,10 @@ def train_deep_learning_models(
         progress_callback(0, total, "訓練 MLP...")
 
     try:
-        X, y = build_ml_dataset(df)
+        X, y, X_next = build_ml_dataset(df)
         if len(X) > 0:
-            split = int(len(X) * 0.8)
+            # 切點對齊到「期」的邊界，避免同一期的 49 個號碼被切開
+            split = (int(len(X) * 0.8) // NUM_COUNT) * NUM_COUNT
             X_train, X_val = X[:split], X[split:]
             y_train, y_val = y[:split], y[split:]
 
@@ -391,18 +447,17 @@ def train_deep_learning_models(
             mlp.fit(X_train, y_train, epochs=epochs)
 
             val_probs = mlp.predict_proba(X_val)
-            try:
-                auc = roc_auc_score(y_val, val_probs)
-            except ValueError:
-                auc = 0.5
+            auc, auc_z = auc_null_z(y_val, val_probs)
 
-            # 預測
-            last_X = X[-NUM_COUNT:]
-            probs = mlp.predict_proba(last_X)
+            # 預測下一期（X_next，不是 X 的最後 49 列）
+            probs = mlp.predict_proba(X_next)
 
             results["MLP"] = {
                 "model": mlp,
-                "metrics": {"auc_roc": auc},
+                "metrics": {
+                    "auc_roc": auc, "oof_auc": auc, "auc_z": auc_z,
+                    "cv_auc_std": 0.0, "n_folds": 1,
+                },
                 "probabilities": probs,
             }
     except Exception as e:
@@ -418,7 +473,7 @@ def train_deep_learning_models(
         progress_callback(1, total, "訓練 LSTM...")
 
     try:
-        X_seq, y_seq = build_sequence_dataset(df, seq_len=20)
+        X_seq, y_seq, X_seq_next = build_sequence_dataset(df, seq_len=20)
         if len(X_seq) > 0:
             split = int(len(X_seq) * 0.8)
             X_train, X_val = X_seq[:split], X_seq[split:]
@@ -428,16 +483,17 @@ def train_deep_learning_models(
             lstm.fit(X_train, y_train, epochs=epochs)
 
             val_probs = lstm.predict_proba(X_val)
-            try:
-                auc = roc_auc_score(y_val.flatten(), val_probs.flatten())
-            except ValueError:
-                auc = 0.5
+            auc, auc_z = auc_null_z(y_val, val_probs)
 
-            probs = lstm.predict_proba(X_seq[-1:]).flatten()
+            # 預測下一期（X_seq_next 的視窗涵蓋到最新一期；X_seq[-1] 只到前一期）
+            probs = lstm.predict_proba(X_seq_next).flatten()
 
             results["LSTM"] = {
                 "model": lstm,
-                "metrics": {"auc_roc": auc},
+                "metrics": {
+                    "auc_roc": auc, "oof_auc": auc, "auc_z": auc_z,
+                    "cv_auc_std": 0.0, "n_folds": 1,
+                },
                 "probabilities": probs,
             }
     except Exception as e:
@@ -453,7 +509,7 @@ def train_deep_learning_models(
         progress_callback(2, total, "訓練 Transformer...")
 
     try:
-        X_seq, y_seq = build_sequence_dataset(df, seq_len=20)
+        X_seq, y_seq, X_seq_next = build_sequence_dataset(df, seq_len=20)
         if len(X_seq) > 0:
             split = int(len(X_seq) * 0.8)
             X_train, X_val = X_seq[:split], X_seq[split:]
@@ -463,16 +519,16 @@ def train_deep_learning_models(
             transformer.fit(X_train, y_train, epochs=epochs)
 
             val_probs = transformer.predict_proba(X_val)
-            try:
-                auc = roc_auc_score(y_val.flatten(), val_probs.flatten())
-            except ValueError:
-                auc = 0.5
+            auc, auc_z = auc_null_z(y_val, val_probs)
 
-            probs = transformer.predict_proba(X_seq[-1:]).flatten()
+            probs = transformer.predict_proba(X_seq_next).flatten()
 
             results["Transformer"] = {
                 "model": transformer,
-                "metrics": {"auc_roc": auc},
+                "metrics": {
+                    "auc_roc": auc, "oof_auc": auc, "auc_z": auc_z,
+                    "cv_auc_std": 0.0, "n_folds": 1,
+                },
                 "probabilities": probs,
             }
     except Exception as e:
@@ -489,37 +545,82 @@ def train_deep_learning_models(
     return results
 
 
-def ensemble_predictions(model_results: dict, weights: dict | None = None) -> np.ndarray:
-    """Stacking Ensemble：加權平均所有模型預測"""
+def auc_significance(metrics: dict) -> float:
+    """取出模型 AUC 顯著高於 0.5 的 z 值（由 auc_null_z 在驗證集上算出）"""
+    return float(metrics.get("auc_z", 0.0))
+
+
+def ensemble_predictions(
+    model_results: dict,
+    weights: dict | None = None,
+    z_threshold: float = 2.0,
+    return_info: bool = False,
+):
+    """Ensemble：加權平均所有模型預測
+
+    權重規則（取代原本的 `max(auc - 0.45, 0.05)`）：
+      原公式會把 AUC 0.52 給 0.07 權重、0.48 給 0.05 權重。但當真實 AUC 就是
+      0.5 時，這些差異全是抽樣雜訊 —— 等於在放大雜訊，還讓使用者以為模型有優劣。
+
+      改為：只有 CV AUC 顯著高於 0.5（z > z_threshold）的模型才依 (auc-0.5) 加權。
+      若沒有任何模型達標，代表沒有證據能區分模型好壞，此時退回等權平均。
+
+    Args:
+        return_info: True 時回傳 (probs, info)，info 含各模型 z 值與是否有顯著模型
+
+    Returns:
+        機率向量 (49,)；return_info=True 時為 (probs, info)
+    """
+    uniform = np.ones(NUM_COUNT) / NUM_COUNT
+    info = {"per_model": {}, "any_significant": False, "scheme": "uniform"}
+
     if not model_results:
-        return np.ones(NUM_COUNT) / NUM_COUNT
+        return (uniform, info) if return_info else uniform
 
-    all_probs = []
-    all_weights = []
-
+    names, all_probs, zs = [], [], []
     for name, result in model_results.items():
         probs = result.get("probabilities")
-        if probs is not None and len(probs) == NUM_COUNT:
-            w = 1.0
-            if weights and name in weights:
-                w = weights[name]
-            else:
-                # 用 AUC 作為權重
-                auc = result.get("metrics", {}).get("auc_roc", 0.5)
-                w = max(auc - 0.45, 0.05)  # 至少 0.05 權重
-
-            all_probs.append(probs)
-            all_weights.append(w)
+        if probs is None or len(probs) != NUM_COUNT:
+            continue
+        metrics = result.get("metrics", {})
+        z = auc_significance(metrics)
+        names.append(name)
+        all_probs.append(np.asarray(probs, dtype=float))
+        zs.append(z)
+        info["per_model"][name] = {
+            "auc": metrics.get("auc_roc", 0.5),
+            "z": z,
+            "significant": z > z_threshold,
+        }
 
     if not all_probs:
-        return np.ones(NUM_COUNT) / NUM_COUNT
+        return (uniform, info) if return_info else uniform
 
     all_probs = np.array(all_probs)
-    all_weights = np.array(all_weights)
-    all_weights = all_weights / all_weights.sum()
+    zs = np.array(zs)
 
-    ensemble = np.average(all_probs, axis=0, weights=all_weights)
-    return ensemble
+    if weights:
+        w = np.array([weights.get(n, 1.0) for n in names], dtype=float)
+        info["scheme"] = "manual"
+    elif (zs > z_threshold).any():
+        # 只採信顯著優於隨機的模型
+        aucs = np.array([info["per_model"][n]["auc"] for n in names])
+        w = np.where(zs > z_threshold, np.maximum(aucs - 0.5, 0.0), 0.0)
+        info["any_significant"] = True
+        info["scheme"] = "significance_weighted"
+    else:
+        # 沒有證據顯示任何模型優於隨機 → 等權
+        w = np.ones(len(names))
+        info["scheme"] = "equal_no_evidence"
+
+    if w.sum() <= 0:
+        w = np.ones(len(names))
+        info["scheme"] = "equal_no_evidence"
+    w = w / w.sum()
+
+    ensemble = np.average(all_probs, axis=0, weights=w)
+    info["weights"] = dict(zip(names, w.tolist()))
+    return (ensemble, info) if return_info else ensemble
 
 
 def select_numbers(probabilities: np.ndarray, n_main: int = 6, n_special: int = 1) -> dict:
