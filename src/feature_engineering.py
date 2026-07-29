@@ -295,22 +295,40 @@ def build_network_metrics(co_matrix: np.ndarray) -> pd.DataFrame:
 # ML 用特徵：為每期每號碼建立訓練資料
 # ---------------------------------------------------------------------------
 
-def build_ml_dataset(df: pd.DataFrame, lookback: int = 10) -> tuple[np.ndarray, np.ndarray]:
+FEATURE_NAMES = [
+    "recent_freq", "gap", "freq_5", "freq_10", "freq_20",
+    "ema", "odd_even", "size", "decade", "tail",
+    "is_prime", "norm_number", "prev_sum", "prev_std", "prev_odd_ratio",
+]
+
+
+def build_ml_dataset(
+    df: pd.DataFrame, lookback: int = 10
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """建立 ML 訓練資料 (向量化版本)
 
-    對每一期，為 49 個號碼各建立特徵向量 + label (是否出現)。
-    使用前 lookback 期的歷史來建特徵。
+    對每一期，為 49 個號碼各建立特徵向量 + label (該號是否為主號)。
+    使用前 lookback 期的歷史來建特徵 —— 第 t 期的特徵只用到 0..t-1 期，無未來資訊。
+
+    重要：特徵矩陣會多算一組 t=total 的列（X_next），也就是「下一期」的特徵。
+    訓練資料 X 最後一組對應 t=total-1，它的 label 是「已經開出的最新一期」；
+    若拿它來當預測輸入，等於在預測一期已知答案的開獎（原本的 off-by-one bug）。
+    要預測未來必須用 X_next。兩者走同一段組裝程式碼，確保特徵定義完全一致。
+
+    Label 定義為「是否為 6 個主號之一」(基準率 6/49)，不含特別號 ——
+    特別號是從剩餘 43 顆球另外開出的，混入 label 會讓基準率變成 7/49，
+    與下游 select_numbers 取前 6 名的用法不一致。
 
     Returns:
-        X: shape (n_samples * 49, n_features)
-        y: shape (n_samples * 49,)  binary labels
+        X:      shape (n_samples * 49, n_features)  訓練特徵
+        y:      shape (n_samples * 49,)             binary labels
+        X_next: shape (49, n_features)              下一期的預測特徵
     """
     numbers_list = get_numbers_array(df)
-    specials = df["special"].tolist()
     total = len(numbers_list)
 
     if total <= lookback:
-        return np.array([]), np.array([])
+        return np.array([]), np.array([]), np.array([])
 
     # 預計算: binary matrix (total, 49) - 向量化
     binary = np.zeros((total, NUM_COUNT), dtype=np.float32)
@@ -336,12 +354,14 @@ def build_ml_dataset(df: pd.DataFrame, lookback: int = 10) -> tuple[np.ndarray, 
         ema_all[i] = alpha * binary[i] + (1 - alpha) * ema_all[i - 1]
 
     # 預計算: gap (每個號碼距離上次出現的期數)
+    # 多算一列 gap_all[total]，供下一期的預測特徵使用
     last_seen = np.full(NUM_COUNT, -1, dtype=np.int32)
-    gap_all = np.zeros((total, NUM_COUNT), dtype=np.float32)
+    gap_all = np.zeros((total + 1, NUM_COUNT), dtype=np.float32)
     for i in range(total):
         gap_all[i] = i - last_seen
         for n in numbers_list[i]:
             last_seen[n - 1] = i
+    gap_all[total] = total - last_seen
 
     # 預計算: 靜態特徵 (49,) - 只算一次
     nums_range = np.arange(1, NUM_COUNT + 1)
@@ -362,65 +382,72 @@ def build_ml_dataset(df: pd.DataFrame, lookback: int = 10) -> tuple[np.ndarray, 
         prev_stds[i] = np.std(s) / 20
         prev_odds[i] = sum(1 for n in s if n % 2 == 1) / 6
 
-    # 建立標籤 binary matrix (含特別號)
-    label_binary = binary.copy()
-    for i, s in enumerate(specials):
-        label_binary[i, s - 1] = 1
-
     # 組裝特徵矩陣
-    n_samples = total - lookback
-    n_features = 15  # freq_lb, gap, freq5, freq10, freq20, ema, odd, size, decade, tail, prime, norm, psum, pstd, podd
-    X = np.zeros((n_samples * NUM_COUNT, n_features), dtype=np.float32)
-    y = np.zeros(n_samples * NUM_COUNT, dtype=np.float32)
+    # 注意 range 上界是 total + 1：多算的最後一組就是「下一期」的預測特徵。
+    # 訓練樣本與預測樣本共用這段組裝程式碼，是為了讓兩者的特徵定義不可能不一致。
+    all_t = list(range(lookback, total + 1))
+    n_blocks = len(all_t)
+    n_features = len(FEATURE_NAMES)
+    feats = np.zeros((n_blocks * NUM_COUNT, n_features), dtype=np.float32)
 
-    for t_idx, t in enumerate(range(lookback, total)):
+    for t_idx, t in enumerate(all_t):
         row_start = t_idx * NUM_COUNT
+        blk = slice(row_start, row_start + NUM_COUNT)
 
-        # 窗口頻率 (向量化)
-        X[row_start:row_start + NUM_COUNT, 0] = _window_freq(t, lookback)
-        X[row_start:row_start + NUM_COUNT, 1] = gap_all[t]
-        X[row_start:row_start + NUM_COUNT, 2] = _window_freq(t, 5)
-        X[row_start:row_start + NUM_COUNT, 3] = _window_freq(t, 10)
-        X[row_start:row_start + NUM_COUNT, 4] = _window_freq(t, 20)
-        X[row_start:row_start + NUM_COUNT, 5] = ema_all[t - 1]
+        # 動態特徵：全部只讀取 0..t-1 期的資訊
+        feats[blk, 0] = _window_freq(t, lookback)
+        feats[blk, 1] = gap_all[t]
+        feats[blk, 2] = _window_freq(t, 5)
+        feats[blk, 3] = _window_freq(t, 10)
+        feats[blk, 4] = _window_freq(t, 20)
+        feats[blk, 5] = ema_all[t - 1]
 
-        # 靜態特徵 (直接填入)
-        X[row_start:row_start + NUM_COUNT, 6] = static_odd
-        X[row_start:row_start + NUM_COUNT, 7] = static_size
-        X[row_start:row_start + NUM_COUNT, 8] = static_decade
-        X[row_start:row_start + NUM_COUNT, 9] = static_tail
-        X[row_start:row_start + NUM_COUNT, 10] = static_prime
-        X[row_start:row_start + NUM_COUNT, 11] = static_norm
+        # 靜態特徵
+        feats[blk, 6] = static_odd
+        feats[blk, 7] = static_size
+        feats[blk, 8] = static_decade
+        feats[blk, 9] = static_tail
+        feats[blk, 10] = static_prime
+        feats[blk, 11] = static_norm
 
         # 前一期統計 (broadcast)
-        X[row_start:row_start + NUM_COUNT, 12] = prev_sums[t - 1]
-        X[row_start:row_start + NUM_COUNT, 13] = prev_stds[t - 1]
-        X[row_start:row_start + NUM_COUNT, 14] = prev_odds[t - 1]
+        feats[blk, 12] = prev_sums[t - 1]
+        feats[blk, 13] = prev_stds[t - 1]
+        feats[blk, 14] = prev_odds[t - 1]
 
-        # 標籤
-        y[row_start:row_start + NUM_COUNT] = label_binary[t]
+    # 切開：前 n_samples 組有 label（可訓練），最後一組是待預測的下一期
+    n_samples = total - lookback
+    X = feats[: n_samples * NUM_COUNT]
+    X_next = feats[n_samples * NUM_COUNT:]
 
-    return X, y
+    # 標籤：是否為當期 6 個主號之一（不含特別號）
+    y = binary[lookback:total].reshape(-1).astype(np.float32)
+
+    return X, y, X_next
 
 
 def build_sequence_dataset(
     df: pd.DataFrame, seq_len: int = 20
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """為 LSTM/Transformer 建立序列資料
 
-    每期表示為 49 維 binary vector (哪些號碼出現)。
-    用前 seq_len 期預測下一期。
+    每期表示為 49 維 binary vector (哪些主號出現)。用前 seq_len 期預測下一期。
+
+    與 build_ml_dataset 同樣的 off-by-one 修正：X 的最後一筆對應的 label 是
+    「已開出的最新一期」，不能拿來當預測輸入。X_next 才是真正指向未來的視窗。
+
+    輸入與輸出都只用主號 (6/49)，兩邊的表示空間一致。
 
     Returns:
-        X: shape (n_samples, seq_len, 49)
-        y: shape (n_samples, 49) binary labels (含特別號)
+        X:      shape (n_samples, seq_len, 49)
+        y:      shape (n_samples, 49)  binary labels
+        X_next: shape (1, seq_len, 49) 下一期的預測輸入
     """
     numbers_list = get_numbers_array(df)
-    specials = df["special"].tolist()
     total = len(numbers_list)
 
     if total <= seq_len:
-        return np.array([]), np.array([])
+        return np.array([]), np.array([]), np.array([])
 
     # 轉為 binary matrix
     binary = np.zeros((total, NUM_COUNT), dtype=np.float32)
@@ -428,15 +455,17 @@ def build_sequence_dataset(
         for n in nums:
             binary[i, n - 1] = 1
 
-    # 加上特別號
-    binary_with_special = binary.copy()
-    for i, s in enumerate(specials):
-        binary_with_special[i, s - 1] = 1
-
     X_seqs = []
     y_seqs = []
     for t in range(seq_len, total):
         X_seqs.append(binary[t - seq_len: t])
-        y_seqs.append(binary_with_special[t])
+        y_seqs.append(binary[t])
 
-    return np.array(X_seqs, dtype=np.float32), np.array(y_seqs, dtype=np.float32)
+    # 下一期：視窗往後推一格，涵蓋到最新一期為止
+    X_next = binary[total - seq_len: total][np.newaxis, :, :]
+
+    return (
+        np.array(X_seqs, dtype=np.float32),
+        np.array(y_seqs, dtype=np.float32),
+        np.array(X_next, dtype=np.float32),
+    )

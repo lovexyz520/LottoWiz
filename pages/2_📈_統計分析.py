@@ -289,9 +289,37 @@ elif analysis_method == "共現分析":
 
 # ----- 加權綜合評分 -----
 elif analysis_method == "加權綜合評分":
-    st.subheader("加權綜合評分")
-    with st.expander("ℹ️ 方法說明"):
-        st.markdown("整合所有統計方法，按權重計算綜合分數。")
+    st.subheader("加權綜合評分（舊版，保留供對照）")
+
+    st.warning(
+        "**這個頁面的加權方式有共線問題。** 下方 7 個方法高度重複："
+        "頻率 vs 泊松 = **+1.00**（排名完全相同）、"
+        "頻率 vs 回歸均值 = **-1.00**（完全相反、互相抵消）、"
+        "貝氏 vs 馬可夫 = 0.77。實際上只有約 3 個獨立訊號。\n\n"
+        "已改良的正交版本請見 **🎯 綜合預測** 頁。"
+    )
+
+    with st.expander("ℹ️ 方法說明與相關矩陣", expanded=False):
+        st.markdown("""
+        整合所有統計方法，按權重計算綜合分數。
+
+        問題在於這些方法不是獨立的意見：
+        * `poisson` 的 `1-exp(-count/50)` 是 `frequency` 的 `count/50` 的單調變換
+        * `regression_to_mean` 是同一向量的反向線性變換
+
+        預設權重下，頻率(1.0) + 泊松(1.0) = 2.0 的「追熱」訊號，
+        被回歸均值(0.8) 直接抵消掉 0.8 —— 這不是 ensemble，是同一個數字加加減減。
+        """)
+        from src.statistical_analysis import method_correlation_matrix
+
+        with st.spinner("計算相關矩陣..."):
+            _corr = method_correlation_matrix(df)
+        st.plotly_chart(
+            px.imshow(_corr, text_auto=".2f", color_continuous_scale="RdBu_r",
+                      zmin=-1, zmax=1, aspect="auto",
+                      title="7 個方法的 Spearman 排名相關矩陣"),
+            use_container_width=True,
+        )
 
     # 權重調整
     st.sidebar.markdown("---")
@@ -340,29 +368,42 @@ elif analysis_method == "加權綜合評分":
 
 # ----- 蒙地卡羅模擬 -----
 elif analysis_method == "蒙地卡羅模擬":
-    st.subheader("蒙地卡羅模擬")
-    with st.expander("ℹ️ 方法說明"):
-        st.markdown("""
-        基於綜合評分的機率分佈，進行大量隨機模擬。
-        統計每個號碼在模擬中被選中的頻率。
-        """)
+    st.subheader("蒙地卡羅模擬（已棄用）")
 
-    n_sim = st.slider("模擬次數", 1000, 100000, 10000, 1000)
-
-    composite = weighted_composite_score(df)
-    probs = np.zeros(NUM_COUNT)
-    for _, row in composite.iterrows():
-        probs[int(row["number"]) - 1] = row["composite_score"]
-
-    result = monte_carlo_simulation(probs, n_simulations=n_sim)
-
-    fig = px.bar(
-        result, x="number", y="sim_freq",
-        color="sim_freq", color_continuous_scale="Viridis",
-        title=f"蒙地卡羅模擬結果 ({n_sim:,} 次)",
-        labels={"number": "號碼", "sim_freq": "被選中比例"},
+    st.error(
+        "**這個功能沒有資訊增益。** 它把綜合評分的機率向量丟進去抽樣，"
+        "再統計抽中頻率 —— 輸出必然收斂回輸入。它只是把既有排名用亂數重畫一次，"
+        "卻被稱為「信心分析」，暗示了不存在的驗證力。\n\n"
+        "真正有意義的模擬是「這組號碼投注 N 期後的**報酬分佈**」，"
+        "見 **💰 期望值與分攤優化** 頁的「長期投注報酬分佈模擬」。"
     )
-    st.plotly_chart(fig, use_container_width=True)
 
-    top6 = result.head(6)["number"].tolist()
-    st.success(f"模擬最常出現號碼：**{sorted(top6)}**")
+    if st.checkbox("我了解，仍要查看舊版輸出"):
+        n_sim = st.slider("模擬次數", 1000, 100000, 10000, 1000)
+
+        composite = weighted_composite_score(df)
+        probs = np.zeros(NUM_COUNT)
+        for _, row in composite.iterrows():
+            probs[int(row["number"]) - 1] = row["composite_score"]
+
+        result = monte_carlo_simulation(probs, n_simulations=n_sim)
+
+        merged = result.sort_values("number")
+        fig = go.Figure()
+        fig.add_trace(go.Bar(x=merged["number"], y=merged["sim_freq"],
+                             name="模擬選中比例"))
+        fig.add_trace(go.Scatter(
+            x=merged["number"], y=merged["input_prob"] * 6,
+            mode="lines+markers", name="輸入機率 × 6", line=dict(color="red"),
+        ))
+        fig.update_layout(
+            title="模擬輸出 vs 輸入機率 —— 兩條線重合，正說明零資訊增益",
+            xaxis_title="號碼", yaxis_title="比例",
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+        corr = np.corrcoef(merged["sim_freq"], merged["input_prob"])[0, 1]
+        st.caption(
+            f"模擬輸出與輸入機率的相關係數 = **{corr:.4f}**。"
+            "越接近 1 越說明這個步驟只是把輸入重述一遍。"
+        )
